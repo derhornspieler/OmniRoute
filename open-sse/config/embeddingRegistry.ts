@@ -19,6 +19,19 @@ export interface EmbeddingModel {
    * reject requests without `input_type` ("query" | "passage"). See issue #1378.
    */
   defaultParams?: Record<string, unknown>;
+  /**
+   * Hard upstream input-token cap for the model's context window. When set, the
+   * embedding handler chunks oversized inputs before dispatch instead of letting
+   * the upstream reject with a context-length 400 (e.g. embeddinggemma-300m on
+   * LM Studio/Vorpal caps at 2048 tokens).
+   */
+  maxInputTokens?: number;
+  /**
+   * Chunk-size target used when splitting oversized inputs. Kept below
+   * maxInputTokens to leave tokenizer-mismatch headroom (our cl100k_base counter
+   * is only an approximation of each model's native tokenizer).
+   */
+  safeChunkTokens?: number;
 }
 
 export interface EmbeddingProvider {
@@ -394,6 +407,58 @@ export function getEmbeddingModelDefaultParams(
 ): Record<string, unknown> | undefined {
   if (!providerConfig || !modelId) return undefined;
   return providerConfig.models.find((m) => m.id === modelId)?.defaultParams;
+}
+
+/**
+ * Context-window caps for well-known embedding models served through dynamic
+ * local providers (LM Studio / Vorpal provider_nodes register with an empty
+ * models[] list, so per-model registry metadata is unavailable). Keys are
+ * matched as substrings of the lowercased model id. safeChunkTokens stays
+ * below maxInputTokens to absorb cl100k_base vs native-tokenizer drift.
+ */
+const KNOWN_EMBEDDING_MODEL_LIMITS: Array<{
+  match: string;
+  maxInputTokens: number;
+  safeChunkTokens: number;
+}> = [
+  { match: "embeddinggemma", maxInputTokens: 2048, safeChunkTokens: 1800 },
+  { match: "nomic-embed-text", maxInputTokens: 2048, safeChunkTokens: 1800 },
+  { match: "all-minilm", maxInputTokens: 512, safeChunkTokens: 440 },
+  { match: "bge-small", maxInputTokens: 512, safeChunkTokens: 440 },
+  { match: "bge-base", maxInputTokens: 512, safeChunkTokens: 440 },
+  { match: "bge-large", maxInputTokens: 512, safeChunkTokens: 440 },
+];
+
+/**
+ * Resolve the input-token limits for an embedding model. Registry model
+ * entries win; otherwise falls back to the known-model table above so dynamic
+ * local providers (Vorpal/LM Studio) still get context-aware shaping.
+ * Returns null when no cap is known — the handler then sends input untouched.
+ */
+export function getEmbeddingModelInputLimits(
+  providerConfig: EmbeddingProvider | null,
+  modelId: string | null
+): { maxInputTokens: number; safeChunkTokens: number } | null {
+  if (!modelId) return null;
+
+  const entry = providerConfig?.models.find((m) => m.id === modelId);
+  if (entry?.maxInputTokens) {
+    return {
+      maxInputTokens: entry.maxInputTokens,
+      safeChunkTokens:
+        entry.safeChunkTokens && entry.safeChunkTokens <= entry.maxInputTokens
+          ? entry.safeChunkTokens
+          : Math.floor(entry.maxInputTokens * 0.875),
+    };
+  }
+
+  const normalized = modelId.toLowerCase();
+  for (const known of KNOWN_EMBEDDING_MODEL_LIMITS) {
+    if (normalized.includes(known.match)) {
+      return { maxInputTokens: known.maxInputTokens, safeChunkTokens: known.safeChunkTokens };
+    }
+  }
+  return null;
 }
 
 /**

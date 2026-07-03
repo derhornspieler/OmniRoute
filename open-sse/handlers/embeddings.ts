@@ -16,9 +16,14 @@
 import {
   getEmbeddingProvider,
   getEmbeddingModelDefaultParams,
+  getEmbeddingModelInputLimits,
   parseEmbeddingModel,
   type EmbeddingProvider,
 } from "../config/embeddingRegistry.ts";
+import {
+  shapeEmbeddingInputForContext,
+  poolChunkedEmbeddings,
+} from "../utils/embeddingChunking.ts";
 import { saveCallLog } from "@/lib/usageDb";
 import { createRequestLogger } from "../utils/requestLogger.ts";
 import { isDetailedLoggingEnabled } from "@/lib/db/detailedLogs";
@@ -89,7 +94,7 @@ export async function handleEmbedding({
       enabled: detailedLoggingEnabled,
       captureStreamChunks,
       connectionId: connectionId || undefined,
-      model: model || body.model as string,
+      model: model || (body.model as string),
       provider: provider || undefined,
     }
   );
@@ -130,9 +135,23 @@ export async function handleEmbedding({
   // the client sent (e.g. input_type, user, truncate for NVIDIA NIM asymmetric models).
   const KNOWN_FIELDS = new Set(["model", "input", "dimensions", "encoding_format"]);
 
+  // Context-window shaping: small-context embedders (e.g. embeddinggemma-300m
+  // on LM Studio/Vorpal — 2048 tokens) reject oversized inputs with a 400.
+  // Chunk oversized string inputs up front and mean-pool the chunk vectors
+  // back to one embedding per original input after the upstream call, so the
+  // client-visible response cardinality never changes.
+  const inputLimits = getEmbeddingModelInputLimits(providerConfig, model);
+  const shapedInput = inputLimits ? shapeEmbeddingInputForContext(body.input, inputLimits) : null;
+  if (shapedInput && log) {
+    log.info(
+      "EMBED",
+      `${provider}/${model} | chunked oversized input: ${shapedInput.groups.length} item(s) -> ${shapedInput.input.length} chunk(s) (cap ${inputLimits!.maxInputTokens} tokens)`
+    );
+  }
+
   const upstreamBody: Record<string, unknown> = {
     model: model,
-    input: body.input,
+    input: shapedInput ? shapedInput.input : body.input,
   };
 
   if (body.dimensions !== undefined) upstreamBody.dimensions = body.dimensions;
@@ -280,10 +299,26 @@ export async function handleEmbedding({
     // Log provider response
     reqLogger.logProviderResponse(response.status, "", response.headers, data);
 
+    // Re-pool chunked embeddings back to one vector per original input.
+    let responseData = data.data || data;
+    if (shapedInput) {
+      const pooled = poolChunkedEmbeddings(responseData, shapedInput.groups, shapedInput.weights);
+      if (!pooled) {
+        // Never return chunk-cardinality data to a client that sent N inputs —
+        // fail loudly instead of silently corrupting the caller's vector store.
+        return {
+          success: false,
+          status: 502,
+          error: "Embedding provider returned an unexpected payload while re-pooling chunked input",
+        };
+      }
+      responseData = pooled;
+    }
+
     // Normalize response to OpenAI format
     const normalizedResponse = {
       object: "list",
-      data: data.data || data,
+      data: responseData,
       model: `${provider}/${model}`,
       usage: data.usage || { prompt_tokens: 0, total_tokens: 0 },
     };
